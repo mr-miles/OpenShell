@@ -990,7 +990,17 @@ pub fn local_socket_path(endpoint: &str) -> Option<&Path> {
         .filter(|path| path.is_absolute())
 }
 
-/// Open a gRPC channel over a local socket. The URI is a placeholder: the
+/// Whether a local socket served by `server_uid` may receive this host's
+/// token and send it assignments: only this process's user or root, never
+/// another local user who bound the path first.
+#[must_use]
+pub fn local_socket_server_allowed(server_uid: u32, own_uid: u32) -> bool {
+    server_uid == own_uid || server_uid == 0
+}
+
+/// Open a gRPC channel over a local socket. TLS does not authenticate the
+/// server here, so the connector checks the serving process's user before any
+/// request, and the supervisor token, is sent. The URI is a placeholder: the
 /// connector ignores it.
 #[cfg(unix)]
 async fn connect_local_socket(path: &Path) -> Result<tonic::transport::Channel, String> {
@@ -999,9 +1009,20 @@ async fn connect_local_socket(path: &Path) -> Result<tonic::transport::Channel, 
         .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
             let path = path.clone();
             async move {
-                tokio::net::UnixStream::connect(path)
-                    .await
-                    .map(hyper_util::rt::TokioIo::new)
+                let stream = tokio::net::UnixStream::connect(&path).await?;
+                let server_uid = stream.peer_cred()?.uid();
+                let own_uid = rustix::process::geteuid().as_raw();
+                if !local_socket_server_allowed(server_uid, own_uid) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!(
+                            "{} is served by uid {server_uid}, not by this supervisor's \
+                             uid {own_uid} or root",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(hyper_util::rt::TokioIo::new(stream))
             }
         }))
         .await
@@ -1709,6 +1730,15 @@ mod tests {
         );
         assert_eq!(local_socket_path("unix:host.sock"), None);
         assert_eq!(local_socket_path("https://gateway.example:8443"), None);
+    }
+
+    #[test]
+    fn only_this_user_or_root_may_serve_the_local_socket() {
+        assert!(local_socket_server_allowed(1000, 1000));
+        assert!(local_socket_server_allowed(0, 1000));
+        assert!(local_socket_server_allowed(0, 0));
+        assert!(!local_socket_server_allowed(1001, 1000));
+        assert!(!local_socket_server_allowed(1000, 0));
     }
 
     /// A driver that hosts the assignment stream itself serves it on a local

@@ -231,17 +231,24 @@ control listener: it dials the gateway and receives its assignments from it.
 - **Driver-hosted stream.** A compute driver that hosts the assignment
   stream itself, rather than the gateway, serves it on a local socket and
   passes `--gateway-endpoint unix:<absolute path>`. The host then dials that
-  socket without TLS, still with the supervisor token as its bearer, and
-  always redials it: redirects and the accepting peer endpoint name network
+  socket without TLS and, before sending anything, requires the serving
+  process to run as its own user or root (`SO_PEERCRED`), so another local
+  user who binds the path first never receives the token or sends
+  assignments. It presents the supervisor token as its bearer and
+  always redials the socket: redirects and the accepting peer endpoint name network
   endpoints, which serve the sandbox sessions. Its sandbox sessions dial the
   peer endpoint the driver's `HostAccepted` names, verified with
   `OPENSHELL_TLS_CA` when it is `https`; `OPENSHELL_TLS_CA` is then optional.
+  The stream stays version-locked: a driver serving it must be built from the
+  same revision as the supervisor, as the gateway is.
 - **Runtime connections.** One routed listener (`--runtime-listen`) accepts every
   instance's runtime-initiated Sandbox Protocol connections; see
   `openshell-sandbox-backend` for the routing preface. An instance whose
   runtime descriptor uses `RuntimeInitiatedUnix` instead is served as a
   dedicated supervisor serves it: the host listens on that driver-provisioned
-  socket for as long as it hosts the instance, removes it when it ends, and
+  socket for as long as it hosts the instance (replacing only a stale socket
+  of its own user at that path, never a live one, another user's, or a
+  non-socket), removes it when it ends, and
   applies the VM workload identity check when the descriptor carries VM
   claims. Its route still keys the instance on the host but is never sent.
 - **Health.** `--address` is a plain TCP listener that accepts and closes
