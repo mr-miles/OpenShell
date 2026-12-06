@@ -2251,6 +2251,27 @@ mod tests {
 
         #[tonic::async_trait]
         impl SupervisorHost for Host {
+            type RegisterSupervisorStream = std::pin::Pin<
+                Box<
+                    dyn tokio_stream::Stream<
+                            Item = Result<
+                                openshell_core::proto::supervisor_host::v1::RegisterSupervisorResponse,
+                                tonic::Status,
+                            >,
+                        > + Send,
+                >,
+            >;
+
+            async fn register_supervisor(
+                &self,
+                _request: tonic::Request<
+                    openshell_core::proto::supervisor_host::v1::RegisterSupervisorRequest,
+                >,
+            ) -> Result<tonic::Response<Self::RegisterSupervisorStream>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("not used by this test"))
+            }
+
             type AttachStream = std::pin::Pin<
                 Box<
                     dyn tokio_stream::Stream<Item = Result<HostGatewayMessage, tonic::Status>>
