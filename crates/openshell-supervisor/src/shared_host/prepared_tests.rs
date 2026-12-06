@@ -48,6 +48,14 @@ fn prepared(route: &str) -> PreparedRuntimeRegistration {
     }
 }
 
+/// A sandbox's own driver-provisioned Unix socket, as a compute driver that hosts
+/// the shared supervisor gives it.
+fn own_socket() -> SandboxTransport {
+    SandboxTransport::RuntimeInitiatedUnix {
+        socket_path: "/run/openshell/sandbox/control.sock".into(),
+    }
+}
+
 fn host(root: &Path) -> Arc<SharedHost> {
     SharedHost::start(SharedHostConfig {
         limits: PoolLimits::default(),
@@ -208,6 +216,7 @@ async fn activation_retains_the_prepared_route_and_rejects_changed_coordinates()
         "identity",
         "transport",
         "evidence",
+        "own socket",
     ] {
         let mut changed = registration.clone();
         match field {
@@ -235,6 +244,7 @@ async fn activation_retains_the_prepared_route_and_rejects_changed_coordinates()
                     ProvisioningEvidence::from_enforcement_evidence("generation-1", b"other-fence")
                         .unwrap();
             }
+            "own socket" => changed.runtime_descriptor.transport = own_socket(),
             _ => unreachable!(),
         }
         assert!(prepared.validate_activation(&changed).is_err(), "{field}");
@@ -415,5 +425,60 @@ async fn prepared_routes_share_capacity_with_active_instances_and_activation_use
             .any(|assignment| assignment.sandbox_id == "claimed-sandbox")
     );
     assert_eq!(unstarted, vec![overflow.route.as_str()]);
+    host.shut_down().await;
+}
+
+/// A prepared runtime is a slot on the shared routed listener, so a runtime on
+/// its own Unix socket cannot be prepared, however the material arrives.
+#[tokio::test]
+async fn a_prepared_runtime_cannot_use_its_own_unix_socket() {
+    let route = "rt-prepared-0123456789";
+    let mut own = prepared(route);
+    own.runtime_descriptor.transport = own_socket();
+    let error = own.validate().unwrap_err();
+    assert!(error.to_string().contains("routed transport"), "{error}");
+    assert!(own.to_assignment().is_err());
+
+    let mut assignment = prepared(route).to_assignment().unwrap();
+    assignment.launch_material = serde_json::to_vec(&own).unwrap();
+    assert!(PreparedRuntimeRegistration::from_assignment(&assignment).is_err());
+
+    let root = tempfile::tempdir().unwrap();
+    let host = host(root.path());
+    let _ = host.reconcile(&snapshot(vec![assignment])).await;
+    assert!(host.prepared.lock().unwrap().is_empty());
+    assert!(host.host.list().is_empty());
+    host.shut_down().await;
+}
+
+/// A launch on the sandbox's own Unix socket never takes a route a prepared
+/// runtime reserves on the routed listener, even past admission's check.
+#[tokio::test]
+async fn a_unix_socket_launch_leaves_a_prepared_route_reserved() {
+    let root = tempfile::tempdir().unwrap();
+    let host = host(root.path());
+    let prepared = prepared("rt-prepared-0123456789");
+    host.reconcile(&snapshot(vec![prepared.to_assignment().unwrap()]))
+        .await
+        .unwrap();
+    let mut registration = activation(&prepared);
+    registration.runtime_descriptor.transport = own_socket();
+    let instance_dir = root.path().join("instance");
+    std::fs::create_dir(&instance_dir).unwrap();
+
+    let outcome = host.instance_launch(registration, None, &instance_dir);
+
+    assert!(
+        matches!(outcome, Err(ControlError::Invalid(_))),
+        "{:?}",
+        outcome.as_ref().err()
+    );
+    assert!(host.prepared.lock().unwrap().contains_key(&prepared.route));
+    assert!(
+        host.router
+            .register(&prepared.route, &prepared.runtime_descriptor.tls)
+            .is_err(),
+        "the reservation still holds the route"
+    );
     host.shut_down().await;
 }
