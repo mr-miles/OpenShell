@@ -984,14 +984,30 @@ impl SharedHost {
             .map_err(|error| ControlError::Invalid(error.to_string()))?;
         // A sandbox on its own driver-provisioned socket is served as a
         // dedicated supervisor serves it; otherwise its runtime connects
-        // through the shared routed listener.
+        // through the shared routed listener, taking over the slot a prepared
+        // runtime reserved there.
         let backend_setup: Box<dyn crate::backend_setup::BackendSetup + Send> = match &registration
             .runtime_descriptor
             .transport
         {
             openshell_sandbox_backend::boundary_protocol::SandboxTransport::RuntimeInitiatedUnix {
                 ..
-            } => Box::new(crate::backend_setup::OpenShellBackendSetup),
+            } => {
+                // A prepared slot only serves its routed runtime; admission
+                // would drop the reservation once this launch succeeded.
+                if self
+                    .prepared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(&registration.route)
+                {
+                    return Err(ControlError::Invalid(
+                        "a prepared runtime reserves this route for its routed transport"
+                            .to_string(),
+                    ));
+                }
+                Box::new(crate::backend_setup::OpenShellBackendSetup)
+            }
             _ => {
                 let mut setup = crate::backend_setup::RoutedBackendSetup::new(
                     self.router.clone(),
